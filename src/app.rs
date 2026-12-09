@@ -34,7 +34,7 @@ use crate::input::{self, KeyModes, MouseButton, MouseEventKind, WheelAction};
 use crate::links::{self, Link, LinkDetector};
 use crate::renderer::{CursorDraw, EguiFrame, PaneFrame, Renderer};
 use crate::resources::ResourceMonitor;
-use crate::session::{GridSnapshot, SavedTab, SessionId, SessionManager, SessionSummary, SpawnRequest, USAGE_TAB};
+use crate::session::{GridSnapshot, SavedTab, SessionId, SessionManager, SessionSummary, SpawnRequest};
 use crate::stats_ui::{self, StatsInput, StatsState};
 use crate::theme::{Theme, ThemeRegistry};
 use crate::usage_stats::UsageStats;
@@ -53,6 +53,8 @@ struct Gfx {
     renderer: Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
+    /// Where macOS drew the traffic lights: right edge and vertical center.
+    traffic_lights: Option<egui::Vec2>,
 }
 
 /// Last frame's pane geometry, in physical pixels, for mouse hit-testing.
@@ -98,8 +100,9 @@ pub struct App {
     chrome: ChromeState,
     palette: PaletteState,
     settings: SettingsState,
-    /// Usage dashboard tab: view state, and its last computed stats keyed by
-    /// (store generation, view state, minute).
+    /// Usage dashboard dialog: open, view state, and its last computed stats
+    /// keyed by (store generation, view state, minute).
+    usage_open: bool,
     stats: StatsState,
     usage_cache: Option<((u64, StatsState, u64), Arc<UsageStats>)>,
     local_tz: jiff::tz::TimeZone,
@@ -172,6 +175,7 @@ impl App {
             chrome: ChromeState::default(),
             palette: PaletteState::default(),
             settings: SettingsState::default(),
+            usage_open: false,
             stats: StatsState::default(),
             usage_cache: None,
             local_tz: jiff::tz::TimeZone::system(),
@@ -213,7 +217,7 @@ impl App {
 
     fn traffic_lights(&self) -> Option<egui::Vec2> {
         (cfg!(target_os = "macos") && self.config.window.decorations == Decorations::Transparent)
-            .then(|| egui::Vec2::new(78.0, 28.0))
+            .then(|| self.gfx.as_ref().and_then(|g| g.traffic_lights).unwrap_or(egui::Vec2::new(70.0, 14.0)))
     }
 
     fn restyle(&mut self) {
@@ -275,6 +279,10 @@ impl App {
         };
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("window: {e}"))?);
         window.set_ime_allowed(true);
+        #[cfg(target_os = "macos")]
+        let traffic_lights = (w.decorations == Decorations::Transparent).then(|| macos_title_bar(&window)).flatten();
+        #[cfg(not(target_os = "macos"))]
+        let traffic_lights = None;
 
         let renderer = Renderer::new(window.clone(), Box::new(event_loop.owned_display_handle()), &font, transparent)?;
         if transparent && !renderer.transparency_supported() {
@@ -289,7 +297,7 @@ impl App {
             None,
             Some(8192),
         );
-        self.gfx = Some(Gfx { window, renderer, egui_ctx, egui_state });
+        self.gfx = Some(Gfx { window, renderer, egui_ctx, egui_state, traffic_lights });
         self.restyle();
         Ok(())
     }
@@ -332,25 +340,20 @@ impl App {
 
     fn close_session(&mut self, id: SessionId) {
         self.workspace.remove_session(id);
-        if id != USAGE_TAB {
-            self.sessions.close(id);
-        }
+        self.sessions.close(id);
         self.request_redraw();
     }
 
-    /// Focuses the usage dashboard tab, opening it in the focused pane.
     fn open_usage(&mut self) {
-        if !self.workspace.focus_session(USAGE_TAB) {
-            self.workspace.add_session(USAGE_TAB);
-        }
+        self.usage_open = true;
         self.monitor.load_history(self.stats.range.history_needed());
         self.request_redraw();
     }
 
-    /// Stats for the dashboard when its tab is on screen. Recomputed only
-    /// when the usage data, the view or the minute changes.
+    /// Stats for the dashboard while it's open. Recomputed only when the
+    /// usage data, the view or the minute changes.
     fn usage_stats(&mut self) -> Option<Arc<UsageStats>> {
-        if !self.workspace.visible_sessions().contains(&USAGE_TAB) {
+        if !self.usage_open {
             return None;
         }
         let now = now_ms();
@@ -809,7 +812,7 @@ impl App {
             self.perform(action);
             return true;
         }
-        if self.egui_wants_keyboard() {
+        if self.usage_open || self.egui_wants_keyboard() {
             return false;
         }
         // Unbound Cmd/Super shortcuts never reach the shell as text.
@@ -870,7 +873,7 @@ impl App {
     }
 
     fn on_mouse_button(&mut self, state: ElementState, button: WinitButton) -> bool {
-        if self.settings.open || self.palette.open {
+        if self.settings.open || self.palette.open || self.usage_open {
             return false;
         }
         let (x, y) = (self.mouse.pos.x, self.mouse.pos.y);
@@ -896,7 +899,7 @@ impl App {
         }
         let Some(hit) = self.hit(x, y) else { return false };
         self.workspace.focus_pane(hit.pane);
-        let Some(id) = hit.session.filter(|id| *id != USAGE_TAB) else { return true };
+        let Some(id) = hit.session else { return true };
         let (row, col, side) = self.grid_point(&hit, x, y);
         if let Some(s) = self.sessions.get(id) {
             s.clear_attention();
@@ -959,7 +962,7 @@ impl App {
         }
         let (x, y) = (self.mouse.pos.x, self.mouse.pos.y);
         let hit = self.hit(x, y)?;
-        let id = hit.session.filter(|id| *id != USAGE_TAB)?;
+        let id = hit.session?;
         let (row, col, _) = self.grid_point(&hit, x, y);
         let session = self.sessions.get(id)?;
         let cwd = session.current_dir();
@@ -1009,7 +1012,7 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) -> bool {
-        if self.settings.open || self.palette.open {
+        if self.settings.open || self.palette.open || self.usage_open {
             return false;
         }
         // The text under the mouse moves: found again on the next mouse move.
@@ -1017,9 +1020,6 @@ impl App {
         let (x, y) = (self.mouse.pos.x, self.mouse.pos.y);
         let Some(hit) = self.hit(x, y) else { return false };
         let Some(id) = hit.session else { return true };
-        if id == USAGE_TAB {
-            return false; // the dashboard scrolls itself
-        }
         let cell_h = self.gfx.as_ref().map(|g| g.renderer.cell_metrics().height as f64).unwrap_or(16.0);
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, dy) => dy as f64 * self.config.terminal.scroll_multiplier,
@@ -1115,7 +1115,7 @@ impl App {
         let palette_items = if self.palette.open { self.palette_items(&summaries) } else { Vec::new() };
         let mut picked = None;
         let banner = self.error.clone().or_else(|| self.config_error.as_ref().map(|e| format!("config.toml: {e}")));
-        let Self { gfx, chrome, palette, sessions, workspace, config, theme, themes, sidebar_visible, settings, font_families, stats, hover_link, .. } = self;
+        let Self { gfx, chrome, palette, sessions, workspace, config, theme, themes, sidebar_visible, settings, font_families, stats, usage_open, hover_link, .. } = self;
         let Some(g) = gfx.as_mut() else { return };
         let scrolled: Vec<SessionId> = workspace.visible_sessions().into_iter().filter(|id| sessions.get(*id).is_some_and(|s| s.is_scrolled())).collect();
         let ui_colors = theme.ui();
@@ -1163,9 +1163,7 @@ impl App {
                     loading: usage_loading,
                     monitor_enabled: config.monitor.enabled,
                 };
-                for view in out.panes.iter().filter(|v| v.session == Some(USAGE_TAB)) {
-                    stats_ui::draw(ui, view.terminal, stats, &stats_input);
-                }
+                *usage_open = stats_ui::show(ui.ctx(), stats, &stats_input);
             }
             if settings.open {
                 settings_out = settings_ui::show(ui.ctx(), settings, &settings_input);
@@ -1447,6 +1445,25 @@ fn style_title_bar(window: &Window, ui: &crate::theme::UiColors, light: bool) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = ui;
+}
+
+/// Stops macOS from dragging the window by its (invisible) title bar, which
+/// lies under the tab bar: empty chrome still moves it via `drag_window`.
+/// Returns where the traffic lights are (right edge, vertical center).
+#[cfg(target_os = "macos")]
+fn macos_title_bar(window: &Window) -> Option<egui::Vec2> {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: winit hands out a valid NSView for the window's lifetime; we're on the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let ns_window = view.window()?;
+    ns_window.setMovable(false);
+    let zoom = ns_window.standardWindowButton(NSWindowButton::ZoomButton)?;
+    let frame = zoom.convertRect_toView(zoom.bounds(), None);
+    let height = ns_window.contentView()?.frame().size.height;
+    let center_y = height - (frame.origin.y + frame.size.height / 2.0);
+    (frame.size.width > 0.0).then(|| egui::Vec2::new((frame.origin.x + frame.size.width) as f32, center_y as f32))
 }
 
 /// The app icon for the title bar, taskbar and Alt+Tab (Windows / Linux).
