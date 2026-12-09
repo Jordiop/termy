@@ -15,7 +15,7 @@ use crate::ai_monitor::{Gauge, format_reset, format_tokens};
 use crate::config::{AgentProfile, ResourcesConfig, SIDEBAR_MIN_WIDTH, SidebarActions, TabStyle};
 use crate::resources::{ResourceUsage, format_bytes, format_cpu};
 use crate::session::{
-    ActivityState, ArchivedSession, SessionFilter, SessionId, SessionSummary, USAGE_TAB, filter_counts, format_elapsed,
+    ActivityState, ArchivedSession, SessionFilter, SessionId, SessionSummary, filter_counts, format_elapsed,
     group_sessions,
 };
 use crate::theme::{Rgb, UiColors};
@@ -90,15 +90,15 @@ struct PaneGeom {
 pub struct Renaming {
     pub id: SessionId,
     pub text: String,
+    /// Edited in the tab, else in the sidebar card (never both at once).
+    pub in_tab: bool,
     /// Focus the text field on the next frame.
     pub focus: bool,
 }
 
 impl ChromeState {
-    fn start_rename(&mut self, id: SessionId, current: String) {
-        if id != USAGE_TAB {
-            self.renaming = Some(Renaming { id, text: current, focus: true });
-        }
+    fn start_rename(&mut self, id: SessionId, current: String, in_tab: bool) {
+        self.renaming = Some(Renaming { id, text: current, in_tab, focus: true });
     }
 }
 
@@ -131,7 +131,7 @@ pub struct ChromeInput<'a> {
     pub tab_style: TabStyle,
     pub tab_radius: f32,
     pub tab_max_width: f32,
-    /// Space reserved at the top-left for native window controls (macOS).
+    /// Native window controls (macOS): right edge and vertical center.
     pub traffic_lights: Option<Vec2>,
     /// Sessions whose viewport is scrolled up.
     pub scrolled: &'a [SessionId],
@@ -308,7 +308,13 @@ fn agent_color(agents: &[AgentProfile], profile: Option<&str>, icon: &str, color
         .unwrap_or_else(|| c32(colors.text_dim))
 }
 
-fn sidebar_toggle(ui: &mut egui::Ui, rect: Rect, colors: &UiColors, out: &mut ChromeOutput) {
+/// Sidebar toggle at `origin` (window's top-left corner), beside the traffic lights.
+fn sidebar_toggle(ui: &mut egui::Ui, origin: Pos2, traffic_lights: Option<Vec2>, colors: &UiColors, out: &mut ChromeOutput) {
+    let center = match traffic_lights {
+        Some(tl) => Pos2::new(origin.x + tl.x + 19.0, origin.y + tl.y),
+        None => Pos2::new(origin.x + 15.0, origin.y + 15.0),
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(22.0));
     let resp = ui.interact(rect, ui.scope_id().with("sidebar-toggle"), Sense::click());
     let color = if resp.hovered() { c32(colors.text_primary) } else { c32(colors.text_dim) };
     let r = rect.shrink(4.0);
@@ -351,21 +357,19 @@ pub fn draw(root: &mut egui::Ui, state: &mut ChromeState, input: &ChromeInput<'_
             // the sidebar is hidden.
             let is_first = order.first() == Some(&pane_id) && rect.left() <= area.left() + 0.5;
             let inset = if !input.sidebar_visible && is_first && rect.top() <= area.top() + 0.5 {
-                input.traffic_lights.map(|v| v.x).unwrap_or(0.0) + 30.0
+                input.traffic_lights.map(|v| v.x + 38.0).unwrap_or(30.0)
             } else {
                 0.0
             };
             let tabs = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TAB_BAR_HEIGHT));
             let tab_rects = tab_bar(ui, state, pane_id, tabs, inset, input, &mut out);
             if inset > 0.0 {
-                let x = input.traffic_lights.map(|v| v.x).unwrap_or(0.0) + 2.0;
-                sidebar_toggle(ui, Rect::from_min_size(Pos2::new(rect.left() + x, rect.top() + 4.0), Vec2::splat(22.0)), colors, &mut out);
+                sidebar_toggle(ui, rect.min, input.traffic_lights, colors, &mut out);
             }
             let session = input.workspace.pane(pane_id).and_then(|p| p.active_session());
-            let terminal_tab = session.is_some_and(|s| s != USAGE_TAB);
-            let footer_h = if input.pane_footer && terminal_tab { FOOTER_HEIGHT } else { 0.0 };
+            let footer_h = if input.pane_footer && session.is_some() { FOOTER_HEIGHT } else { 0.0 };
             let terminal = Rect::from_min_max(Pos2::new(rect.left(), tabs.bottom()), Pos2::new(rect.right(), rect.bottom() - footer_h));
-            if let Some(sid) = session.filter(|_| terminal_tab) {
+            if let Some(sid) = session {
                 if footer_h > 0.0 {
                     let footer_rect = Rect::from_min_max(Pos2::new(rect.left(), terminal.bottom()), rect.max);
                     footer(ui, footer_rect, sid, input);
@@ -522,12 +526,12 @@ fn sidebar(ui: &mut egui::Ui, state: &mut ChromeState, input: &ChromeInput<'_>, 
 
     // Header row: window controls + sidebar toggle; empty space drags.
     let header_h = if input.traffic_lights.is_some() { 38.0 } else { 34.0 };
-    let toggle_x = input.traffic_lights.map(|v| v.x - 8.0).unwrap_or(0.0);
     let header = ui.interact(Rect::from_min_size(full.min, Vec2::new(full.width(), header_h)), ui.scope_id().with("sidebar-drag"), Sense::click_and_drag());
     if header.drag_started() {
         out.actions.push(UiAction::DragWindow);
     }
-    sidebar_toggle(ui, Rect::from_min_size(Pos2::new(full.left() + toggle_x, full.top() + 8.0), Vec2::splat(22.0)), colors, out);
+    // The panel's inner margin shifts `full`; the toggle is placed from the window edge.
+    sidebar_toggle(ui, Pos2::new(0.0, full.top()), input.traffic_lights, colors, out);
     ui.add_space(header_h);
 
     // + New session.
@@ -791,7 +795,7 @@ fn session_card(ui: &mut egui::Ui, state: &mut ChromeState, s: &SessionSummary, 
     // The task leads when the agent reported one; the session name goes below.
     let task_first = !s.renamed && s.subtitle != s.state.label();
     let (title, subtitle) = if task_first { (&s.subtitle, &s.title) } else { (&s.title, &s.subtitle) };
-    if !rename_field(ui, state, s.id, title_rect, 12.5, colors, out) {
+    if !rename_field(ui, state, s.id, false, title_rect, 12.5, colors, out) {
         ui.painter().with_clip_rect(title_rect).text(Pos2::new(text_left, rect.top() + 13.0), Align2::LEFT_CENTER, title, FontId::proportional(12.5), c32(colors.text_primary));
     }
     let p = ui.painter();
@@ -819,26 +823,25 @@ fn session_card(ui: &mut egui::Ui, state: &mut ChromeState, s: &SessionSummary, 
     p.with_clip_rect(sub_rect).text(Pos2::new(text_left, rect.top() + 28.0), Align2::LEFT_CENTER, subtitle, FontId::proportional(11.0), c32(sub_color));
 
     if resp.double_clicked() {
-        state.start_rename(s.id, s.title.clone());
+        state.start_rename(s.id, s.title.clone(), false);
     } else if resp.clicked() {
         out.actions.push(UiAction::FocusSession(s.id));
     }
-    resp.context_menu(|ui| session_menu(ui, state, s.id, s.title.clone(), s.renamed, input.workspace, out));
+    resp.context_menu(|ui| session_menu(ui, state, s.id, s.title.clone(), s.renamed, false, input.workspace, out));
 }
 
 /// Right-click menu shared by tabs and sidebar cards.
-fn session_menu(ui: &mut egui::Ui, state: &mut ChromeState, id: SessionId, current: String, renamed: bool, workspace: &Workspace, out: &mut ChromeOutput) {
-    if id != USAGE_TAB {
-        if ui.button("Rename…").clicked() {
-            state.start_rename(id, current);
-            ui.close();
-        }
-        if renamed && ui.button("Reset name").clicked() {
-            out.actions.push(UiAction::RenameSession(id, String::new()));
-            ui.close();
-        }
-        ui.separator();
+#[allow(clippy::too_many_arguments)]
+fn session_menu(ui: &mut egui::Ui, state: &mut ChromeState, id: SessionId, current: String, renamed: bool, in_tab: bool, workspace: &Workspace, out: &mut ChromeOutput) {
+    if ui.button("Rename…").clicked() {
+        state.start_rename(id, current, in_tab);
+        ui.close();
     }
+    if renamed && ui.button("Reset name").clicked() {
+        out.actions.push(UiAction::RenameSession(id, String::new()));
+        ui.close();
+    }
+    ui.separator();
     // A pane's only tab can't be split off from itself.
     if let Some(pane) = workspace.pane_of(id).filter(|p| workspace.pane(*p).is_some_and(|p| p.tabs.len() > 1)) {
         for (label, dir) in [("Move to split right", SplitDir::Vertical), ("Move to split down", SplitDir::Horizontal)] {
@@ -855,10 +858,11 @@ fn session_menu(ui: &mut egui::Ui, state: &mut ChromeState, id: SessionId, curre
     }
 }
 
-/// Draws the inline name editor when `id` is being renamed. Enter or
-/// clicking away saves, Escape cancels. Returns whether it was drawn.
-fn rename_field(ui: &mut egui::Ui, state: &mut ChromeState, id: SessionId, rect: Rect, size: f32, colors: &UiColors, out: &mut ChromeOutput) -> bool {
-    let Some(r) = state.renaming.as_mut().filter(|r| r.id == id) else { return false };
+/// Draws the inline name editor when `id` is being renamed here (tab or
+/// card). Enter or clicking away saves, Escape cancels. Returns whether it was drawn.
+#[allow(clippy::too_many_arguments)]
+fn rename_field(ui: &mut egui::Ui, state: &mut ChromeState, id: SessionId, in_tab: bool, rect: Rect, size: f32, colors: &UiColors, out: &mut ChromeOutput) -> bool {
+    let Some(r) = state.renaming.as_mut().filter(|r| r.id == id && r.in_tab == in_tab) else { return false };
     ui.painter().rect_filled(rect.expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(4), c32(colors.input_background));
     let edit = egui::TextEdit::singleline(&mut r.text)
         .id(ui.scope_id().with(("rename", id)))
@@ -977,10 +981,9 @@ fn tab_bar(ui: &mut egui::Ui, state: &mut ChromeState, pane_id: PaneId, rect: Re
 
         let (title, icon, profile, attention, renamed) = match summary {
             Some(s) => (s.tab_label(), s.icon.as_str(), s.profile.as_deref(), s.attention, s.renamed),
-            None if *sid == USAGE_TAB => ("Usage".into(), "chart", None, false, false),
             None => ("…".into(), "shell", None, false, false),
         };
-        let color = if *sid == USAGE_TAB { c32(colors.accent) } else { agent_color(input.agents, profile, icon, colors) };
+        let color = agent_color(input.agents, profile, icon, colors);
         let icon_pos = Pos2::new(tab.left() + 14.0, cy);
         paint_icon(p, icon_pos, 5.5, icon, color);
         if attention && !active {
@@ -988,7 +991,7 @@ fn tab_bar(ui: &mut egui::Ui, state: &mut ChromeState, pane_id: PaneId, rect: Re
         }
         let text_color = if active || (hovered && style == TabStyle::Underline) { colors.text_primary } else { colors.text_dim };
         let text_rect = Rect::from_min_max(Pos2::new(tab.left() + 26.0, cy - 8.0), Pos2::new(tab.right() - 22.0, cy + 8.0));
-        let editing = rename_field(ui, state, *sid, text_rect, 12.0, colors, out);
+        let editing = rename_field(ui, state, *sid, true, text_rect, 12.0, colors, out);
         if !editing {
             ui.painter().with_clip_rect(text_rect).text(Pos2::new(text_rect.left(), cy), Align2::LEFT_CENTER, &title, FontId::proportional(12.0), c32(text_color));
         }
@@ -1017,11 +1020,11 @@ fn tab_bar(ui: &mut egui::Ui, state: &mut ChromeState, pane_id: PaneId, rect: Re
         if close_resp.clicked() || resp.middle_clicked() || close_resp.middle_clicked() {
             out.actions.push(UiAction::CloseSession(*sid));
         } else if resp.double_clicked() {
-            state.start_rename(*sid, title.clone());
+            state.start_rename(*sid, title.clone(), true);
         } else if resp.clicked() {
             out.actions.push(UiAction::ActivateTab(pane_id, index));
         }
-        resp.context_menu(|ui| session_menu(ui, state, *sid, title.clone(), renamed, input.workspace, out));
+        resp.context_menu(|ui| session_menu(ui, state, *sid, title.clone(), renamed, true, input.workspace, out));
     }
 
     let plus =Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(plus_w, rect.height()));
@@ -1168,8 +1171,7 @@ fn empty_state(ui: &mut egui::Ui, area: Rect, input: &ChromeInput<'_>, out: &mut
         out.actions.push(UiAction::DragWindow);
     }
     if !input.sidebar_visible {
-        let x = input.traffic_lights.map(|v| v.x).unwrap_or(0.0) + 2.0;
-        sidebar_toggle(ui, Rect::from_min_size(Pos2::new(area.left() + x, area.top() + 4.0), Vec2::splat(22.0)), colors, out);
+        sidebar_toggle(ui, area.min, input.traffic_lights, colors, out);
     }
     let center = area.center();
     ui.painter().text(center - Vec2::new(0.0, 30.0), Align2::CENTER_CENTER, "No open sessions", FontId::proportional(14.0), c32(colors.text_dim));
@@ -1188,5 +1190,89 @@ impl SessionSummary {
     /// (OSC title), else the session name.
     pub fn tab_label(&self) -> String {
         if !self.renamed && self.subtitle != self.state.label() { self.subtitle.clone() } else { self.title.clone() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeRegistry;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn renaming_a_tab_with_the_sidebar_open_saves_the_name() {
+        let reg = ThemeRegistry::builtin();
+        let theme = &reg.themes()[0];
+        let colors = theme.ui();
+        let summaries = vec![SessionSummary {
+            id: 1,
+            title: "shell".into(),
+            renamed: false,
+            subtitle: ActivityState::Waiting.label().into(),
+            icon: "shell".into(),
+            profile: None,
+            project_name: "p".into(),
+            project_root: PathBuf::from("/p"),
+            cwd: PathBuf::from("/p"),
+            state: ActivityState::Waiting,
+            attention: false,
+            elapsed: Duration::from_secs(1),
+            started_unix_ms: 0,
+            exit_code: None,
+        }];
+        let mut workspace = Workspace::new();
+        workspace.add_session(1);
+        let (usage, resources, resource_display) = (HashMap::new(), HashMap::new(), ResourcesConfig::default());
+        let input = ChromeInput {
+            colors: &colors,
+            terminal_background: theme.colors.background,
+            summaries: &summaries,
+            usage: &usage,
+            resources: &resources,
+            resource_display: &resource_display,
+            archived: &[],
+            workspace: &workspace,
+            agents: &[],
+            sidebar_visible: true,
+            sidebar_width: 220.0,
+            sidebar_actions: SidebarActions::Bottom,
+            pane_footer: true,
+            tab_style: TabStyle::Flat,
+            tab_radius: 6.0,
+            tab_max_width: 200.0,
+            traffic_lights: None,
+            scrolled: &[],
+            new_session_shortcut: String::new(),
+            search_shortcut: String::new(),
+            error: None,
+        };
+        let ctx = egui::Context::default();
+        let mut state = ChromeState::default();
+        let tab = Pos2::new(280.0, 15.0);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, state: &mut ChromeState| {
+            time += 0.05;
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+            let raw = egui::RawInput { screen_rect: Some(screen), events, time: Some(time), ..Default::default() };
+            let mut out = ChromeOutput::default();
+            let mut full = ctx.run_ui(raw, |ui| out = draw(ui, state, &input));
+            full.textures_delta.clear();
+            out.actions
+        };
+        let click = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(tab)], &mut state);
+        for _ in 0..2 {
+            frame(vec![click(true)], &mut state);
+            frame(vec![click(false)], &mut state);
+        }
+        // The card in the sidebar must not steal and end the edit.
+        assert!(frame(vec![], &mut state).is_empty());
+        assert!(frame(vec![egui::Event::Text("x".into())], &mut state).is_empty());
+        assert!(state.renaming.is_some());
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let actions = frame(vec![enter], &mut state);
+        assert!(matches!(&actions[..], [UiAction::RenameSession(1, name)] if name.ends_with('x')), "{actions:?}");
+        assert!(state.renaming.is_none());
     }
 }
