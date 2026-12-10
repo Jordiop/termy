@@ -1,4 +1,4 @@
-//! The "Agent usage" dashboard tab: KPI cards, tokens by day, an hour-of-week
+//! The "Agent usage" dashboard dialog: KPI cards, tokens by day, an hour-of-week
 //! heatmap, and model / agent tables. Everything is painted with egui's
 //! painter from a precomputed [`UsageStats`]; this module never touches the
 //! usage store itself.
@@ -40,6 +40,8 @@ const CHART_H: f32 = 236.0;
 const ROW_H: f32 = 23.0;
 /// Two columns from this content width up.
 const WIDE: f32 = 820.0;
+/// Room for the dialog's close button at the right of the header.
+const CLOSE_W: f32 = 36.0;
 
 fn provider_color(p: Provider, colors: &UiColors) -> Color32 {
     match p {
@@ -89,10 +91,39 @@ fn font(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// Paints the dashboard into `rect` (the pane's content area).
-pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut StatsState, input: &StatsInput<'_>) {
+/// Shows the dashboard as a modal dialog; returns false once it's closed
+/// (close button, Escape or a click outside).
+pub fn show(ctx: &egui::Context, state: &mut StatsState, input: &StatsInput<'_>) -> bool {
+    let screen = ctx.content_rect();
+    let size = Vec2::new((screen.width() - 64.0).clamp(320.0, 1000.0), (screen.height() - 64.0).clamp(240.0, 760.0));
+    let colors = input.colors;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("termy-usage"))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(
+            egui::Frame::new()
+                .fill(c32(input.background))
+                .stroke(Stroke::new(1.0, c32(colors.border)))
+                .corner_radius(CornerRadius::same(10)),
+        )
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            draw(ui, rect, state, input);
+            let button = Rect::from_center_size(Pos2::new(rect.right() - MARGIN - 13.0, rect.top() + MARGIN + 16.0), Vec2::splat(26.0));
+            let resp = ui.interact(button, ui.scope_id().with("usage-close"), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(button, CornerRadius::same(6), c32(colors.button_background));
+            }
+            let color = if resp.hovered() { colors.text_primary } else { colors.text_dim };
+            paint_icon(ui.painter(), button.center(), 8.0, "close", c32(color));
+            close = resp.on_hover_text("Close (Esc)").clicked();
+        });
+    !(close || modal.should_close())
+}
+
+/// Paints the dashboard into `rect`.
+fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut StatsState, input: &StatsInput<'_>) {
     let pal = Palette::new(input.colors, input.background);
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, c32(input.background));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("usage-dashboard"));
     child.set_clip_rect(rect);
     egui::ScrollArea::vertical().id_salt("usage-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
@@ -103,7 +134,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut StatsState, input: &Stats
         let mut y = area.top() + MARGIN;
         let left = area.left() + MARGIN;
 
-        header(ui, Rect::from_min_size(Pos2::new(left, y), Vec2::new(w, HEADER_H)), state, input, &pal);
+        header(ui, Rect::from_min_size(Pos2::new(left, y), Vec2::new(w - CLOSE_W, HEADER_H)), state, input, &pal);
         y += HEADER_H + GAP;
 
         let s = input.stats;
